@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.2.3 — VODKA 0.6.3 base (untested merge)
+
+- **Rebased onto VODKA 0.6.3** (from 0.6.1): texture-streaming and zoom-hitch work (0.6.2), first-menu input during startup compilation (0.6.3), Series S DLAA plumbing, save import checks, 13 launcher languages (incl. Arabic), faster shader-prepare scanning. The shader pack is unchanged, so the replacement shaders and caches stay valid.
+- vodka-rdna's own work is kept: the AMD workarounds, Anti-Lag 2, FSR frame generation changes, the shipped pipeline-list support (its container scan now runs inside 0.6.3's new scan), the AMD crash hints and the Agility SDK (`0x887E0003`) hint.
+- Merged by 3-way merge against the 0.6.1 base; conflicts in `hooks.rs`, `translate.rs`, `pipeline/created.rs`, `larp-hle/settings.rs` and the launcher were resolved by hand. **Not yet run on a GPU**; see the CI build for whether it compiles.
+
 ## 1.2.2 — car glass and a streaming crash
 
 - **Car glass no longer black or flickering on RX 6000/7000.** The breakable-glass pass was left out on every AMD card because AMD's compiler crashes on it on RX 9000; it is now made on RDNA 2 and RDNA 3 (tested on an RX 7900 XTX) and left out only on other AMD cards (`LARP_AMD_GLASS_PREPASS=1`/`0` overrides).

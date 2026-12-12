@@ -14,8 +14,10 @@ The launcher is built into <TargetDir>\launcher.
 .PARAMETER SkipBuild
 Packages existing builds. Both must carry a build ID of the current commit, from the same run
 of this script.
+.PARAMETER SkipInstaller
+Builds only the portable package and removes any previous installer from dist.
 .PARAMETER AllowDirty
-Packages a checkout with uncommitted changes to tracked files (test builds only).
+Packages a checkout with uncommitted changes, including untracked files (test builds only).
 .EXAMPLE
 .\scripts\build-release.ps1 -TargetDir F:\DevCaches\vodka-fat
 #>
@@ -95,6 +97,16 @@ function Assert-BuildId([string]$Name, [byte[]]$Bytes, [string]$Expected) {
     }
 }
 
+# Read only the launcher's [package] or [[package]] table, never a dependency's version.
+function Get-LauncherVersion([string]$Path) {
+    $packages = @((Get-Content -LiteralPath $Path -Raw) -csplit '(?m)^(?=\[)' |
+        Where-Object { $_ -cmatch '^(?:\[package\]|\[\[package\]\])\s' -and $_ -cmatch '(?m)^name\s*=\s*"larp-launcher"\s*$' })
+    if ($packages.Count -ne 1 -or $packages[0] -cnotmatch '(?m)^version\s*=\s*"([^"]+)"\s*$') {
+        throw "Expected one larp-launcher package with a version in '$Path'."
+    }
+    $Matches[1]
+}
+
 # Runs a native command in a folder with extra environment variables, restoring them after.
 function Invoke-Build([string]$Dir, [hashtable]$Env, [scriptblock]$Command) {
     $previous = @{}
@@ -127,21 +139,27 @@ $launcherDir = Join-Path $repo 'launcher'
 # The commit being released, and a clean checkout so the build matches it.
 $commit = (& git -C $repo rev-parse HEAD).Trim()
 if ($LASTEXITCODE -ne 0 -or $commit -notmatch '^[0-9a-f]{40}$') { throw 'Could not read the checkout commit.' }
-$dirty = & git -C $repo status --porcelain --untracked-files=no
-if ($dirty -and -not $AllowDirty) {
-    throw "The checkout has uncommitted changes:`n$($dirty -join "`n")`nCommit them or pass -AllowDirty."
+if (-not $AllowDirty) {
+    $status = & git -C $repo status --porcelain=v1 --untracked-files=all
+    if ($LASTEXITCODE -ne 0) { throw 'Could not check the checkout for uncommitted changes.' }
+    # Only the seven untracked local icon drafts are exempt. Tracked changes still count.
+    $dirty = $status | Where-Object { $_ -cnotmatch '^\?\? launcher/src-tauri/icons/icon-[1-7]\.png$' }
+    if ($dirty) {
+        throw "The checkout has uncommitted changes:`n$($dirty -join "`n")`nCommit them or pass -AllowDirty."
+    }
 }
 
 # One version everywhere: the launcher reads its own to offer updates.
-$version = ([regex]::Match((Get-Content -Raw (Join-Path $launcherDir 'src-tauri\Cargo.toml')),
-    '(?m)^version\s*=\s*"([^"]+)"')).Groups[1].Value
+$version = Get-LauncherVersion (Join-Path $launcherDir 'src-tauri\Cargo.toml')
 $versions = [ordered]@{
     'launcher/src-tauri/Cargo.toml' = $version
+    'launcher/src-tauri/Cargo.lock' = Get-LauncherVersion (Join-Path $launcherDir 'src-tauri\Cargo.lock')
     'launcher/src-tauri/tauri.conf.json' = (Get-Content -Raw (Join-Path $launcherDir 'src-tauri\tauri.conf.json') | ConvertFrom-Json).version
     'launcher/package.json' = (Get-Content -Raw (Join-Path $launcherDir 'package.json') | ConvertFrom-Json).version
     'CHANGELOG.md' = ([regex]::Match((Get-Content -Raw (Join-Path $repo 'CHANGELOG.md')), '(?m)^## (\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)')).Groups[1].Value
 }
-if (-not $version -or @($versions.Values | Select-Object -Unique).Count -ne 1) {
+$mismatches = @($versions.Values | Where-Object { $_ -isnot [string] -or $_ -cne $version })
+if ($version -notmatch '^\d+\.\d+\.\d+$' -or $mismatches.Count) {
     throw "Versions disagree: $(($versions.GetEnumerator() | ForEach-Object { "$($_.Key)=$($_.Value)" }) -join ', ')."
 }
 
@@ -186,6 +204,10 @@ if ($SkipBuild) {
     }
     if ($LASTEXITCODE -ne 0) { throw "pnpm failed to start ('$($pnpm -join ' ') --version')." }
 
+    # Fail on dependency or UI errors before spending minutes linking the runtime.
+    Invoke-Build $launcherDir @{ COREPACK_ENABLE_AUTO_PIN = '0' } { & $pnpm[0] @pnpmArgs install --frozen-lockfile }
+    Invoke-Build $launcherDir @{ COREPACK_ENABLE_AUTO_PIN = '0' } { & $pnpm[0] @pnpmArgs run build }
+
     # vodka.exe: fat LTO and one codegen unit, as the published builds are.
     Invoke-Build $repo @{
         DXC = $dxc
@@ -197,9 +219,7 @@ if ($SkipBuild) {
         VODKA_BUILD_ID = $buildId
     } { cargo build --release --locked -p larp --target $targetTriple }
 
-    # vodka-launcher.exe: the web UI, then the Tauri program that embeds it.
-    Invoke-Build $launcherDir @{} { & $pnpm[0] @pnpmArgs install --frozen-lockfile }
-    Invoke-Build $launcherDir @{} { & $pnpm[0] @pnpmArgs build }
+    # Embed the web UI built above.
     Invoke-Build (Join-Path $launcherDir 'src-tauri') @{
         RUSTFLAGS = $null
         CARGO_ENCODED_RUSTFLAGS = $null
@@ -360,6 +380,9 @@ try {
 
     if (Test-Path -LiteralPath $release) { [IO.Directory]::Move($release, $backup) }
     try {
+        # A locked old installer must stop a portable-only release before the new
+        # folder or zip appears. File.Delete is a no-op when no installer exists.
+        if ($SkipInstaller) { [IO.File]::Delete((Join-Path $dist $setupName)) }
         [IO.Directory]::Move($payload, $release)
     } catch {
         if (Test-Path -LiteralPath $backup) { [IO.Directory]::Move($backup, $release) }
